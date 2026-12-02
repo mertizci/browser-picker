@@ -38,7 +38,9 @@ struct SourceApplicationPicker: View {
                 isPresented = false
             }
         }
-        .onAppear { catalog.refresh() }
+        .onAppear {
+            if !bundleIdentifier.isEmpty { catalog.refresh() }
+        }
     }
 }
 
