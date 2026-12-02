@@ -7,10 +7,10 @@ struct InstalledApplication: Identifiable, Hashable, Sendable {
 
     init?(url: URL) {
         guard url.pathExtension.lowercased() == "app",
+              !url.deletingLastPathComponent().pathComponents.contains(where: { $0.hasSuffix(".app") }),
               let bundle = Bundle(url: url),
               let identifier = bundle.bundleIdentifier, !identifier.isEmpty else { return nil }
-        guard bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true,
-              !url.deletingLastPathComponent().pathComponents.contains(where: { $0.hasSuffix(".app") }) else { return nil }
+        guard bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true else { return nil }
         // System implementation helpers are not apps users can choose as link sources.
         if url.path.hasPrefix("/System/Library/"),
            !url.path.hasPrefix("/System/Library/CoreServices/Applications/"),
@@ -40,6 +40,8 @@ final class ApplicationCatalog: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var scanned: [InstalledApplication] = []
     private var indexed: [InstalledApplication] = []
+    private var isReadingIndex = false
+    private var needsIndexRead = false
 
     func refresh() {
         if observers.isEmpty {
@@ -55,29 +57,44 @@ final class ApplicationCatalog: ObservableObject {
         guard !isLoading else { return }
         isLoading = true
         // Scan standard folders too, so choosing apps works when Spotlight indexing is disabled.
+        let runningURLs = NSWorkspace.shared.runningApplications.compactMap(\.bundleURL)
         Task {
-            let found = await Task.detached(priority: .userInitiated) { Self.scanStandardFolders() }.value
-            scanned = found
+            scanned = await Task.detached(priority: .userInitiated) {
+                runningURLs.compactMap(InstalledApplication.init) + Self.scanStandardFolders()
+            }.value
             mergeApplications()
             isLoading = false
         }
     }
 
     private func readIndex() {
-        query.disableUpdates()
-        defer { query.enableUpdates() }
-        indexed = query.results.compactMap { result in
-            guard let path = (result as? NSMetadataItem)?.value(forAttribute: NSMetadataItemPathKey) as? String else { return nil }
-            let url = URL(fileURLWithPath: path)
-            return InstalledApplication(url: url)
+        // Coalesce updates while resolving a snapshot. Slow bundles must not stall
+        // the UI or start overlapping full scans for successive Spotlight updates.
+        guard !isReadingIndex else {
+            needsIndexRead = true
+            return
         }
-        mergeApplications()
+        isReadingIndex = true
+        Task {
+            repeat {
+                needsIndexRead = false
+                query.disableUpdates()
+                let paths = query.results.compactMap {
+                    ($0 as? NSMetadataItem)?.value(forAttribute: NSMetadataItemPathKey) as? String
+                }
+                query.enableUpdates()
+                indexed = await Task.detached(priority: .utility) {
+                    paths.compactMap { InstalledApplication(url: URL(fileURLWithPath: $0, isDirectory: true)) }
+                }.value
+                mergeApplications()
+            } while needsIndexRead
+            isReadingIndex = false
+        }
     }
 
     private func mergeApplications() {
-        let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL.flatMap(InstalledApplication.init) }
         var byID: [String: InstalledApplication] = [:]
-        for app in running + scanned + indexed where byID[app.id] == nil {
+        for app in scanned + indexed where byID[app.id] == nil {
             byID[app.id] = app
         }
         applications = byID.values.sorted {
